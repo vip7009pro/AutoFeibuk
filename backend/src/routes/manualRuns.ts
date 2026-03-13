@@ -21,12 +21,44 @@ manualRunsRouter.post("/scan", async (req, res) => {
   try {
     const job = await scanQueue.add(
       "scanSources",
-      { managedPageId: page.id },
+      { managedPageId: page.id, force: true },
       { removeOnComplete: 1000, removeOnFail: 1000 }
     );
     res.json({ ok: true, jobId: job.id, name: job.name });
   } finally {
     await scanQueue.close();
+  }
+});
+
+const jobStatusSchema = z.object({
+  queue: z.enum(["scanQueue", "rewriteQueue", "repostQueue", "fbLoginQueue"]),
+  jobId: z.string().min(1)
+});
+
+manualRunsRouter.get("/job", async (req, res) => {
+  const parsed = jobStatusSchema.safeParse({ queue: req.query.queue, jobId: req.query.jobId });
+  if (!parsed.success) return res.status(400).json({ error: "invalid_input", details: parsed.error.flatten() });
+
+  const q = new Queue(parsed.data.queue, { connection: redisConnection });
+  try {
+    const job = await q.getJob(parsed.data.jobId);
+    if (!job) return res.status(404).json({ error: "not_found" });
+
+    const state = await job.getState();
+    res.json({
+      ok: true,
+      queue: parsed.data.queue,
+      jobId: job.id,
+      name: job.name,
+      state,
+      progress: job.progress,
+      failedReason: job.failedReason ?? null,
+      finishedOn: job.finishedOn ?? null,
+      processedOn: job.processedOn ?? null,
+      timestamp: job.timestamp ?? null
+    });
+  } finally {
+    await q.close();
   }
 });
 

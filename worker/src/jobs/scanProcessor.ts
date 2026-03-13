@@ -6,12 +6,13 @@ import type { ScanJobData } from "../queues/scanQueue.js";
 
 export async function scanProcessor(job: Job<ScanJobData>) {
   const managedPageId = job.data.managedPageId;
+  const force = job.data.force === true;
 
   const managedPage = await prisma.managedPage.findUnique({ where: { id: managedPageId } });
   if (!managedPage) return;
 
   const automation = await prisma.automationJob.findUnique({ where: { managedPageId } });
-  if (!automation || automation.status !== "running") return;
+  if (!force && (!automation || automation.status !== "running")) return;
 
   const sources = await prisma.sourcePage.findMany({
     where: { managedPageId, active: true },
@@ -20,14 +21,64 @@ export async function scanProcessor(job: Job<ScanJobData>) {
 
   const fb = createFacebookAdapter({ userId: managedPage.userId });
 
+  await job.updateProgress({
+    phase: "starting",
+    sourcesTotal: sources.length,
+    sourcesDone: 0,
+    postsDetected: 0,
+    postsCreated: 0,
+    postsSkippedExisting: 0,
+    previews: [] as Array<{ sourcePageId: string; facebookPostId: string; contentPreview: string }>
+  });
+
+  let sourcesDone = 0;
+  let postsDetected = 0;
+  let postsCreated = 0;
+  let postsSkippedExisting = 0;
+  let previews: Array<{ sourcePageId: string; facebookPostId: string; contentPreview: string }> = [];
+
   for (const source of sources) {
+    await job.updateProgress({
+      phase: "scanning",
+      sourcesTotal: sources.length,
+      sourcesDone,
+      currentSourceId: source.id,
+      currentSourceUrl: source.sourcePageUrl,
+      postsDetected,
+      postsCreated,
+      postsSkippedExisting,
+      previews
+    });
+
     const detected = await fb.scanSourcePage(source.sourcePageUrl);
+
+    postsDetected += detected.length;
+    for (const p of detected.slice(0, 3)) {
+      if (previews.length >= 10) break;
+      const contentPreview = (p.content ?? "").replace(/\s+/g, " ").trim().slice(0, 180);
+      previews.push({ sourcePageId: source.id, facebookPostId: p.facebookPostId, contentPreview });
+    }
+
+    await job.updateProgress({
+      phase: "scanning",
+      sourcesTotal: sources.length,
+      sourcesDone,
+      currentSourceId: source.id,
+      currentSourceUrl: source.sourcePageUrl,
+      postsDetected,
+      postsCreated,
+      postsSkippedExisting,
+      previews
+    });
 
     for (const p of detected) {
       const exists = await prisma.post.findUnique({
         where: { sourcePageId_facebookPostId: { sourcePageId: source.id, facebookPostId: p.facebookPostId } }
       });
-      if (exists) continue;
+      if (exists) {
+        postsSkippedExisting++;
+        continue;
+      }
 
       const created = await prisma.post.create({
         data: {
@@ -37,6 +88,19 @@ export async function scanProcessor(job: Job<ScanJobData>) {
           ,
           imageUrls: p.images ?? []
         }
+      });
+
+      postsCreated++;
+      await job.updateProgress({
+        phase: "scanning",
+        sourcesTotal: sources.length,
+        sourcesDone,
+        currentSourceId: source.id,
+        currentSourceUrl: source.sourcePageUrl,
+        postsDetected,
+        postsCreated,
+        postsSkippedExisting,
+        previews
       });
 
       await rewriteQueue.add(
@@ -52,7 +116,29 @@ export async function scanProcessor(job: Job<ScanJobData>) {
     }
 
     await prisma.sourcePage.update({ where: { id: source.id }, data: { lastScanTime: new Date() } });
+    sourcesDone++;
+    await job.updateProgress({
+      phase: "scanning",
+      sourcesTotal: sources.length,
+      sourcesDone,
+      postsDetected,
+      postsCreated,
+      postsSkippedExisting,
+      previews
+    });
   }
 
-  await prisma.automationJob.update({ where: { managedPageId }, data: { lastRun: new Date() } });
+  if (automation) {
+    await prisma.automationJob.update({ where: { managedPageId }, data: { lastRun: new Date() } });
+  }
+
+  await job.updateProgress({
+    phase: "done",
+    sourcesTotal: sources.length,
+    sourcesDone,
+    postsDetected,
+    postsCreated,
+    postsSkippedExisting,
+    previews
+  });
 }

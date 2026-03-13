@@ -4,6 +4,7 @@ import { api } from "../api/client";
 
 export function ManagedPagesPage() {
   const qc = useQueryClient();
+  const [manualScanJobByPage, setManualScanJobByPage] = useState<Record<string, string>>({});
   const pages = useQuery({
     queryKey: ["managed-pages"],
     queryFn: async () => (await api.get("/managed-pages")).data.pages
@@ -51,7 +52,32 @@ export function ManagedPagesPage() {
     mutationFn: async (p: { managedPageId: string }) => {
       return (await api.post(`/manual/scan`, p)).data;
     },
-    onSuccess: async () => qc.invalidateQueries({ queryKey: ["status"] })
+    onSuccess: async (data, vars) => {
+      const jobId = String(data?.jobId ?? "");
+      if (jobId) {
+        setManualScanJobByPage((m) => ({ ...m, [vars.managedPageId]: jobId }));
+      }
+      await qc.invalidateQueries({ queryKey: ["status"] });
+    }
+  });
+
+  const manualScanStatus = useQuery({
+    queryKey: ["manual-scan-status", manualScanJobByPage],
+    queryFn: async () => {
+      const entries = Object.entries(manualScanJobByPage);
+      const results: Record<string, any> = {};
+      for (const [managedPageId, jobId] of entries) {
+        try {
+          const r = await api.get(`/manual/job`, { params: { queue: "scanQueue", jobId } });
+          results[managedPageId] = r.data;
+        } catch (e: any) {
+          results[managedPageId] = { ok: false, error: e?.response?.data?.error ?? "unknown" };
+        }
+      }
+      return results;
+    },
+    enabled: Object.keys(manualScanJobByPage).length > 0,
+    refetchInterval: 1500
   });
 
   const rows = useMemo(() => pages.data ?? [], [pages.data]);
@@ -133,6 +159,49 @@ export function ManagedPagesPage() {
                   >
                     Manual Scan
                   </button>
+                  {manualScanJobByPage[p.id] ? (
+                    <div className="mr-2 inline-block align-middle text-left">
+                      <div className="text-xs text-slate-400">
+                        {(() => {
+                          const st = (manualScanStatus.data as any)?.[p.id];
+                          const state = st?.state ?? "unknown";
+                          const prog = st?.progress;
+                          const phase = typeof prog === "object" && prog ? prog.phase : null;
+                          const reason = st?.failedReason;
+                          const base = `scan: ${state}${phase ? `/${phase}` : ""}`;
+                          return reason ? `${base} (${reason})` : base;
+                        })()}
+                      </div>
+                      <div className="mt-1 text-xs text-slate-400">
+                        {(() => {
+                          const st = (manualScanStatus.data as any)?.[p.id];
+                          const prog = st?.progress;
+                          if (!prog || typeof prog !== "object") return null;
+                          const d = prog.postsDetected ?? 0;
+                          const c = prog.postsCreated ?? 0;
+                          const s = prog.postsSkippedExisting ?? 0;
+                          return `detected: ${d} | new: ${c} | skipped: ${s}`;
+                        })()}
+                      </div>
+                      <div className="mt-1 max-w-[520px] text-xs text-slate-300">
+                        {(() => {
+                          const st = (manualScanStatus.data as any)?.[p.id];
+                          const prog = st?.progress;
+                          const previews = prog?.previews;
+                          if (!Array.isArray(previews) || previews.length === 0) return null;
+                          return (
+                            <div className="space-y-1">
+                              {previews.slice(0, 5).map((x: any, idx: number) => (
+                                <div key={idx} className="truncate">
+                                  {x.contentPreview}
+                                </div>
+                              ))}
+                            </div>
+                          );
+                        })()}
+                      </div>
+                    </div>
+                  ) : null}
                   <button
                     className="mr-2 rounded bg-slate-800 px-3 py-1 hover:bg-slate-700 disabled:opacity-60"
                     disabled={switchIdentity.isPending}

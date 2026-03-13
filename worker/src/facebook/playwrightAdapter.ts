@@ -1,4 +1,5 @@
 import crypto from "crypto";
+import { URL } from "url";
 import type { FacebookAdapter, FacebookAdapterContext, FbDetectedPost, FbManagedPage } from "./types.js";
 import { loadCookieData } from "./cookieStore.js";
 import { createContextFromCookies, rand, sleep } from "./pwSession.js";
@@ -69,39 +70,103 @@ export function createPlaywrightFacebookAdapter(ctx: FacebookAdapterContext): Fa
         const isLoggedIn = await page.locator("text=Log in").first().count();
         if (isLoggedIn > 0) throw new Error("facebook_not_logged_in");
 
-        await page.waitForTimeout(rand(800, 1600));
+        // Mobile feed is often lazy-loaded; scroll a bit to ensure posts render.
+        await page.waitForTimeout(rand(900, 1600));
+        for (let i = 0; i < 3; i++) {
+          await page.mouse.wheel(0, rand(700, 1200));
+          await page.waitForTimeout(rand(700, 1100));
+        }
 
-        const messageLocators = page.locator('div[data-ad-preview="message"]').locator(":scope");
-        const count = Math.min(await messageLocators.count(), 5);
+        const messageCandidates = [
+          page.locator('div[data-ad-preview="message"]'),
+          page.locator('div[data-ad-rendering-role="story_message"]'),
+          // Fallback: look for story/article containers then grab any visible message-ish block.
+          page.locator('article').locator('div[dir="auto"]')
+        ];
+
+        let messageLocators = messageCandidates[0].locator(":scope");
+        for (const cand of messageCandidates) {
+          const c = await cand.count();
+          if (c > 0) {
+            messageLocators = cand.locator(":scope");
+            break;
+          }
+        }
+
+        const rawCount = await messageLocators.count();
+        const count = Math.min(rawCount, 5);
 
         const results: FbDetectedPost[] = [];
         for (let i = 0; i < count; i++) {
           const el = messageLocators.nth(i);
+          const container = el.locator('xpath=ancestor::article[1]').first();
+          try {
+            if ((await container.count()) > 0) {
+              const seeMore = container
+                .locator('a, div[role="button"], span')
+                .filter({ hasText: /See more|Xem thêm/i })
+                .first();
+              if ((await seeMore.count()) > 0) {
+                await seeMore.click({ timeout: 2000 });
+                await page.waitForTimeout(350);
+              }
+            }
+          } catch {
+            // best-effort
+          }
+
           const content = (await el.innerText()).trim();
           if (!content) continue;
 
-          const images = await el.evaluate((node) => {
-            const container = (node as HTMLElement).closest('div[data-ft]') ?? node.parentElement;
-            const imgs = Array.from(container?.querySelectorAll('img') ?? []);
-            const srcs = imgs
-              .map((img) => (img as HTMLImageElement).currentSrc || (img as HTMLImageElement).src)
-              .filter((s) => typeof s === "string" && s.length > 0);
-            const filtered = srcs.filter((s) => {
-              const u = s.toLowerCase();
-              if (u.includes("/images/emoji")) return false;
-              if (u.includes("emoji.php")) return false;
-              if (u.includes("static.xx.fbcdn.net")) return false;
-              return true;
+          const images = await (async () => {
+            const nodeForImages = (await container.count()) > 0 ? container : el;
+            return nodeForImages.evaluate((node) => {
+              const root = node as any;
+              const imgs = Array.from(root?.querySelectorAll?.('img') ?? []);
+              const urls: string[] = [];
+
+              for (const img of imgs) {
+                try {
+                  const rect = (img as any).getBoundingClientRect?.();
+                  const w = rect?.width ?? 0;
+                  const h = rect?.height ?? 0;
+                  // filter out avatars/icons/emojis by size
+                  if (w < 80 || h < 80) continue;
+
+                  const src = (img as any).currentSrc || (img as any).src;
+                  if (typeof src !== "string" || src.length === 0) continue;
+                  const u = src.toLowerCase();
+                  if (u.includes("/images/emoji")) continue;
+                  if (u.includes("emoji.php")) continue;
+                  if (u.includes("static.xx.fbcdn.net")) continue;
+                  // prefer CDN media, avoid data URIs
+                  if (u.startsWith("data:")) continue;
+                  if (!u.includes("fbcdn.net")) continue;
+
+                  urls.push(src);
+                } catch {
+                  // ignore
+                }
+              }
+
+              const uniq = Array.from(new Set(urls));
+              return uniq.slice(0, 10);
             });
-            const uniq = Array.from(new Set(filtered));
-            return uniq.slice(0, 10);
-          });
+          })();
 
           results.push({
             facebookPostId: `pw_${stableId(target + "|" + content)}_${i}`,
             content,
             images
           });
+        }
+
+        if (results.length === 0) {
+          const tmpDir = path.join(os.tmpdir(), "autofeibuk");
+          fs.mkdirSync(tmpDir, { recursive: true });
+          const p = path.join(tmpDir, `fb_scan_no_posts_${stableId(target)}_${Date.now()}.png`);
+          await page.screenshot({ path: p, fullPage: true });
+          throw new Error(`facebook_scan_no_posts_detected:${p}`);
         }
 
         return results;
