@@ -15,6 +15,7 @@ export function Layout() {
             <Link className="text-slate-200 hover:text-white" to="/managed-pages">Managed Pages</Link>
             <Link className="text-slate-200 hover:text-white" to="/sources">Source Pages</Link>
             <Link className="text-slate-200 hover:text-white" to="/automation">Automation</Link>
+            <Link className="text-slate-200 hover:text-white" to="/scan">Scan</Link>
             <Link className="text-slate-200 hover:text-white" to="/history">History</Link>
             <button
               className="rounded bg-slate-800 px-3 py-1 hover:bg-slate-700"

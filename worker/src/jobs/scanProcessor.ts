@@ -1,7 +1,6 @@
 import type { Job } from "bullmq";
 import { prisma } from "../db/prisma.js";
 import { createFacebookAdapter } from "../facebook/index.js";
-import { rewriteQueue } from "../queues/rewriteQueue.js";
 import type { ScanJobData } from "../queues/scanQueue.js";
 
 export async function scanProcessor(job: Job<ScanJobData>) {
@@ -103,16 +102,7 @@ export async function scanProcessor(job: Job<ScanJobData>) {
         previews
       });
 
-      await rewriteQueue.add(
-        "rewritePost",
-        { postId: created.id },
-        {
-          attempts: 3,
-          backoff: { type: "exponential", delay: 10_000 },
-          removeOnComplete: 1000,
-          removeOnFail: 1000
-        }
-      );
+      void created;
     }
 
     await prisma.sourcePage.update({ where: { id: source.id }, data: { lastScanTime: new Date() } });

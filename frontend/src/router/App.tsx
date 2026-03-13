@@ -7,6 +7,7 @@ import { ManagedPagesPage } from "../pages/ManagedPagesPage";
 import { SourcePagesPage } from "../pages/SourcePagesPage";
 import { AutomationMonitorPage } from "../pages/AutomationMonitorPage";
 import { PostHistoryPage } from "../pages/PostHistoryPage";
+import { ScanPage } from "../pages/ScanPage";
 
 export function App() {
   const token = useAuthStore((s) => s.token);
@@ -22,6 +23,7 @@ export function App() {
         <Route path="managed-pages" element={<ManagedPagesPage />} />
         <Route path="sources" element={<SourcePagesPage />} />
         <Route path="automation" element={<AutomationMonitorPage />} />
+        <Route path="scan" element={<ScanPage />} />
         <Route path="history" element={<PostHistoryPage />} />
       </Route>
     </Routes>

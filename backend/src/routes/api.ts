@@ -7,6 +7,7 @@ import { automationRouter } from "./automation.js";
 import { postsRouter } from "./posts.js";
 import { statusRouter } from "./status.js";
 import { manualRunsRouter } from "./manualRuns.js";
+import { mediaRouter } from "./media";
 
 export const apiRouter = Router();
 
@@ -17,4 +18,5 @@ apiRouter.use("/sources", sourcesRouter);
 apiRouter.use("/automation", automationRouter);
 apiRouter.use("/status", statusRouter);
 apiRouter.use("/manual", manualRunsRouter);
+apiRouter.use("/media", mediaRouter);
 apiRouter.use("/", postsRouter);

@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import { URL } from "url";
+import process from "process";
 import type { FacebookAdapter, FacebookAdapterContext, FbDetectedPost, FbManagedPage } from "./types.js";
 import { loadCookieData } from "./cookieStore.js";
 import { createContextFromCookies, rand, sleep } from "./pwSession.js";
@@ -19,6 +20,11 @@ function normalizeToMobile(url: string) {
   } catch {
     return url;
   }
+}
+
+function normalizeForScan(url: string) {
+  const useMobile = (process.env.FB_SCAN_MOBILE ?? "false") === "true";
+  return useMobile ? normalizeToMobile(url) : url;
 }
 
 async function openCreatePostDialog(page: import("playwright").Page) {
@@ -62,7 +68,7 @@ export function createPlaywrightFacebookAdapter(ctx: FacebookAdapterContext): Fa
       const session = await createContextFromCookies(cookieData);
       try {
         const page = await session.context.newPage();
-        const target = normalizeToMobile(sourcePageUrl);
+        const target = normalizeForScan(sourcePageUrl);
 
         await page.goto(target, { waitUntil: "domcontentloaded", timeout: 60_000 });
         await sleep(rand(800, 1600));
@@ -70,7 +76,7 @@ export function createPlaywrightFacebookAdapter(ctx: FacebookAdapterContext): Fa
         const isLoggedIn = await page.locator("text=Log in").first().count();
         if (isLoggedIn > 0) throw new Error("facebook_not_logged_in");
 
-        // Mobile feed is often lazy-loaded; scroll a bit to ensure posts render.
+        // Feed is often lazy-loaded; scroll a bit to ensure posts render.
         await page.waitForTimeout(rand(900, 1600));
         for (let i = 0; i < 3; i++) {
           await page.mouse.wheel(0, rand(700, 1200));
@@ -78,10 +84,12 @@ export function createPlaywrightFacebookAdapter(ctx: FacebookAdapterContext): Fa
         }
 
         const messageCandidates = [
+          // Common on desktop
           page.locator('div[data-ad-preview="message"]'),
           page.locator('div[data-ad-rendering-role="story_message"]'),
-          // Fallback: look for story/article containers then grab any visible message-ish block.
-          page.locator('article').locator('div[dir="auto"]')
+          // Common fallback: any auto-direction text inside a feed unit/article
+          page.locator('[role="article"]').locator('div[dir="auto"]'),
+          page.locator('div[data-pagelet^="FeedUnit_"]').locator('div[dir="auto"]')
         ];
 
         let messageLocators = messageCandidates[0].locator(":scope");
@@ -99,23 +107,54 @@ export function createPlaywrightFacebookAdapter(ctx: FacebookAdapterContext): Fa
         const results: FbDetectedPost[] = [];
         for (let i = 0; i < count; i++) {
           const el = messageLocators.nth(i);
-          const container = el.locator('xpath=ancestor::article[1]').first();
+          const containerRoleArticle = el.locator('xpath=ancestor-or-self::*[@role="article"][1]').first();
+          const containerFeedUnit = el.locator('xpath=ancestor::*[starts-with(@data-pagelet, "FeedUnit_")][1]').first();
+          const container = (await containerFeedUnit.count()) > 0 ? containerFeedUnit : containerRoleArticle;
+
           try {
-            if ((await container.count()) > 0) {
-              const seeMore = container
-                .locator('a, div[role="button"], span')
-                .filter({ hasText: /See more|Xem thêm/i })
-                .first();
-              if ((await seeMore.count()) > 0) {
-                await seeMore.click({ timeout: 2000 });
-                await page.waitForTimeout(350);
+            await el.scrollIntoViewIfNeeded();
+            await page.waitForTimeout(250);
+          } catch {
+            // ignore
+          }
+
+          try {
+            const scopes = [(await container.count()) > 0 ? container : null, el].filter(Boolean) as any[];
+            for (const scope of scopes) {
+              // Click expanders repeatedly because FB can have nested "See more".
+              for (let k = 0; k < 4; k++) {
+                const expanders = scope.locator(
+                  [
+                    'a[aria-label*="See more" i]',
+                    'a[aria-label*="Xem thêm" i]',
+                    'div[role="button"][aria-label*="See more" i]',
+                    'div[role="button"][aria-label*="Xem thêm" i]',
+                    'a, div[role="button"], span'
+                  ].join(',')
+                ).filter({ hasText: /See more|Xem thêm/i });
+                const n = await expanders.count();
+                if (n === 0) break;
+                // Click all visible expanders (best-effort)
+                let clicked = 0;
+                for (let j = 0; j < Math.min(n, 3); j++) {
+                  try {
+                    await expanders.nth(j).click({ timeout: 1500 });
+                    clicked++;
+                    await page.waitForTimeout(250);
+                  } catch {
+                    // ignore
+                  }
+                }
+                if (clicked === 0) break;
               }
             }
           } catch {
             // best-effort
           }
 
-          const content = (await el.innerText()).trim();
+          let content = (await el.innerText()).trim();
+          // Clean up any leftover expand tokens that sometimes get included in innerText on desktop.
+          content = content.replace(/\s*(See more|Xem thêm)\s*\.{0,3}\s*$/i, "").trim();
           if (!content) continue;
 
           const images = await (async () => {
@@ -123,26 +162,50 @@ export function createPlaywrightFacebookAdapter(ctx: FacebookAdapterContext): Fa
             return nodeForImages.evaluate((node) => {
               const root = node as any;
               const imgs = Array.from(root?.querySelectorAll?.('img') ?? []);
+              const bgEls = Array.from(root?.querySelectorAll?.('[style*="background-image"]') ?? []);
               const urls: string[] = [];
 
               for (const img of imgs) {
                 try {
-                  const rect = (img as any).getBoundingClientRect?.();
-                  const w = rect?.width ?? 0;
-                  const h = rect?.height ?? 0;
-                  // filter out avatars/icons/emojis by size
-                  if (w < 80 || h < 80) continue;
+                  const nw = (img as any).naturalWidth ?? 0;
+                  const nh = (img as any).naturalHeight ?? 0;
+                  // natural sizes are more reliable than layout rect on lazy-loaded desktop feeds
+                  if (nw > 0 && nh > 0 && (nw < 200 || nh < 200)) continue;
 
                   const src = (img as any).currentSrc || (img as any).src;
                   if (typeof src !== "string" || src.length === 0) continue;
                   const u = src.toLowerCase();
+                  if (u.startsWith("data:")) continue;
                   if (u.includes("/images/emoji")) continue;
                   if (u.includes("emoji.php")) continue;
                   if (u.includes("static.xx.fbcdn.net")) continue;
-                  // prefer CDN media, avoid data URIs
-                  if (u.startsWith("data:")) continue;
-                  if (!u.includes("fbcdn.net")) continue;
+                  if (u.includes("p50x50")) continue;
+                  if (u.includes("p40x40")) continue;
+                  if (u.includes("p32x32")) continue;
+                  if (!(u.includes("fbcdn.net") || u.includes("fna.fbcdn.net") || u.includes("scontent"))) continue;
+                  urls.push(src);
+                } catch {
+                  // ignore
+                }
+              }
 
+              for (const el of bgEls) {
+                try {
+                  const style = (el as any).style?.backgroundImage;
+                  if (typeof style !== "string" || style.length === 0) continue;
+                  const m = style.match(/url\(["']?(.*?)["']?\)/i);
+                  if (!m?.[1]) continue;
+                  const src = m[1];
+                  if (typeof src !== "string" || src.length === 0) continue;
+                  const u = src.toLowerCase();
+                  if (u.startsWith("data:")) continue;
+                  if (u.includes("/images/emoji")) continue;
+                  if (u.includes("emoji.php")) continue;
+                  if (u.includes("static.xx.fbcdn.net")) continue;
+                  if (u.includes("p50x50")) continue;
+                  if (u.includes("p40x40")) continue;
+                  if (u.includes("p32x32")) continue;
+                  if (!(u.includes("fbcdn.net") || u.includes("fna.fbcdn.net") || u.includes("scontent"))) continue;
                   urls.push(src);
                 } catch {
                   // ignore
