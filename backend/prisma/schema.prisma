@@ -1,0 +1,126 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum ManagedPageType {
+  page
+  profile
+}
+
+enum RepostStatus {
+  pending
+  posted
+  failed
+}
+
+enum AutomationStatus {
+  running
+  paused
+}
+
+model User {
+  id           String           @id @default(cuid())
+  email        String           @unique
+  passwordHash String           @map("password_hash")
+  createdAt    DateTime         @default(now()) @map("created_at")
+
+  facebookAccounts FacebookAccount[]
+  managedPages     ManagedPage[]
+
+  @@map("users")
+}
+
+model FacebookAccount {
+  id         String   @id @default(cuid())
+  userId     String   @map("user_id")
+  cookieData String?  @map("cookie_data")
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@map("facebook_accounts")
+}
+
+model ManagedPage {
+  id             String          @id @default(cuid())
+  userId         String          @map("user_id")
+  facebookPageId String          @map("facebook_page_id")
+  pageName       String          @map("page_name")
+  pageType       ManagedPageType @default(page) @map("page_type")
+  createdAt      DateTime        @default(now()) @map("created_at")
+
+  user            User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  sourcePages     SourcePage[]
+  reposts         Repost[]
+  automationJob   AutomationJob?
+
+  @@unique([userId, facebookPageId])
+  @@index([userId])
+  @@map("managed_pages")
+}
+
+model SourcePage {
+  id            String    @id @default(cuid())
+  managedPageId String    @map("managed_page_id")
+  sourcePageName String   @map("source_page_name")
+  sourcePageUrl  String   @map("source_page_url")
+  lastScanTime   DateTime? @map("last_scan_time")
+  active        Boolean   @default(true)
+
+  managedPage ManagedPage @relation(fields: [managedPageId], references: [id], onDelete: Cascade)
+  posts       Post[]
+
+  @@index([managedPageId])
+  @@map("source_pages")
+}
+
+model Post {
+  id              String   @id @default(cuid())
+  sourcePageId    String   @map("source_page_id")
+  facebookPostId  String   @map("facebook_post_id")
+  originalContent String   @map("original_content")
+  rewrittenContent String? @map("rewritten_content")
+  imageUrls       String[] @default([]) @map("image_urls")
+  createdAt       DateTime @default(now()) @map("created_at")
+
+  sourcePage SourcePage @relation(fields: [sourcePageId], references: [id], onDelete: Cascade)
+  reposts    Repost[]
+
+  @@unique([sourcePageId, facebookPostId])
+  @@index([sourcePageId])
+  @@map("posts")
+}
+
+model Repost {
+  id               String       @id @default(cuid())
+  managedPageId    String       @map("managed_page_id")
+  postId           String       @map("post_id")
+  facebookRepostId String?      @map("facebook_repost_id")
+  status           RepostStatus @default(pending)
+  createdAt        DateTime     @default(now()) @map("created_at")
+
+  managedPage ManagedPage @relation(fields: [managedPageId], references: [id], onDelete: Cascade)
+  post        Post        @relation(fields: [postId], references: [id], onDelete: Cascade)
+
+  @@index([managedPageId])
+  @@index([postId])
+  @@map("reposts")
+}
+
+model AutomationJob {
+  id                  String           @id @default(cuid())
+  managedPageId       String           @unique @map("managed_page_id")
+  status              AutomationStatus @default(paused)
+  scanIntervalSeconds Int              @default(300) @map("scan_interval_seconds")
+  lastRun             DateTime?        @map("last_run")
+
+  managedPage ManagedPage @relation(fields: [managedPageId], references: [id], onDelete: Cascade)
+
+  @@map("automation_jobs")
+}
